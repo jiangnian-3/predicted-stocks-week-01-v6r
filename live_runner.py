@@ -83,6 +83,7 @@ ETF_CONFIDENCE_EXTRA_FRAC = 0.25
 ETF_LEG_CAP_FRAC = 0.95
 ETF_ADD_CAP_FRAC = 0.50
 ETF_GROSS_CAP_FRAC = 1.80
+COHERENCE_MIN_MARGIN_FRAC = 0.20
 TRAIL_ARM_FRAC = 0.03
 TRAIL_PULLBACK_FRAC = 0.06
 TRAIL_RESIDUAL_FRAC = 0.05
@@ -821,18 +822,43 @@ def family_target_values(equity: float, score: float, volatility: float) -> tupl
     return {"selected_fraction": selected_fraction, "probe_fraction": 0.0}, selected
 
 
+def consensus_direction(signals: dict[str, tuple[float, float] | None]) -> int | None:
+    """Choose a direction only when confidence-weighted family votes agree."""
+    bullish = bearish = 0.0
+    for signal in signals.values():
+        if signal is None:
+            continue
+        score, volatility = float(signal[0]), float(signal[1])
+        if not arithmetic.isfinite(score) or not arithmetic.isfinite(volatility) or volatility <= 0:
+            continue
+        if abs(score) < SIGNAL_ENTRY_THRESHOLD:
+            continue
+        weight = confidence_fraction(score, volatility)
+        if score > 0:
+            bullish += weight
+        elif score < 0:
+            bearish += weight
+    total = bullish + bearish
+    if total <= 0:
+        return None
+    margin = (bullish - bearish) / total
+    if margin >= COHERENCE_MIN_MARGIN_FRAC:
+        return 1
+    if margin <= -COHERENCE_MIN_MARGIN_FRAC:
+        return -1
+    return None
+
+
 def family_targets(
     equity: float,
     positions: dict[str, dict[str, float | bool]],
     scores: dict[str, tuple[float, float]],
 ) -> tuple[dict[str, float], dict[str, str], bool]:
-    """Plan ETF targets while preserving families without fresh, decisive signals.
-
-    The boolean is false if any held ETF lacks a fresh official mark: no ETF add may
-    be sized safely until the unknown exposure becomes measurable.
-    """
+    """Focus ETF exposure on a clear cross-family direction, never offset it with a minority vote."""
     if not arithmetic.isfinite(equity) or equity <= 0:
         return {}, {}, False
+    signals = {name: aggregate_signal(scores, family) for name, family in ETF_FAMILIES.items()}
+    direction = consensus_direction(signals)
     targets: dict[str, float] = {}
     selected_by_family: dict[str, str] = {}
     active: list[tuple[str, dict, float, str]] = []
@@ -840,48 +866,44 @@ def family_targets(
     unknown_exposure = False
     for family_name, family in ETF_FAMILIES.items():
         bull, bear = str(family["bull"]), str(family["bear"])
-        signal = aggregate_signal(scores, family)
         bull_value = current_value(bull, positions)
         bear_value = current_value(bear, positions)
         if bull_value is None or bear_value is None:
             unknown_exposure = True
             continue
-
-        probe_floor = max(equity * 0.01, REBALANCE_EPSILON_USD)
-        current_side: str | None = None
-        if bull_value > probe_floor and bull_value > bear_value * 1.5:
-            current_side = "bull"
-        elif bear_value > probe_floor and bear_value > bull_value * 1.5:
-            current_side = "bear"
-
+        signal = signals.get(family_name)
         if signal is None:
             fixed_exposure += bull_value + bear_value
             continue
         score, volatility = signal
-        fractions, signal_side = family_target_values(equity, score, volatility)
-        if current_side is None and (signal_side is None or abs(score) < SIGNAL_ENTRY_THRESHOLD):
-            # Small/neutral signals do not open an ETF direction from the two probes.
+        if direction is None:
+            # Conflicting/noisy families do not create fresh leveraged exposure.
             fixed_exposure += bull_value + bear_value
             continue
-        if current_side is not None and (
-            signal_side is None or (signal_side != current_side and abs(score) < SIGNAL_FLIP_THRESHOLD)
-        ):
-            # Keep the existing direction through near-zero crossings; only a stronger
-            # opposing signal may rotate the pair.
-            selected_side = current_side
-            selected_fraction = min(ETF_LEG_CAP_FRAC, ETF_BASE_FRAC + ETF_CONFIDENCE_EXTRA_FRAC * confidence_fraction(score, volatility))
-        else:
-            selected_side = signal_side
-            selected_fraction = float(fractions.get("selected_fraction", ETF_BASE_FRAC))
-        if selected_side is None:
+        signal_side = "bull" if score > 0 else "bear" if score < 0 else None
+        if signal_side is None:
             fixed_exposure += bull_value + bear_value
             continue
-        selected_symbol = bull if selected_side == "bull" else bear
-        other_symbol = bear if selected_side == "bull" else bull
+        if abs(score) < SIGNAL_ENTRY_THRESHOLD:
+            # A sub-threshold family does not add a full leveraged leg merely because
+            # the cross-family vote is strong; preserve any existing exposure unchanged.
+            fixed_exposure += bull_value + bear_value
+            continue
+        if (score > 0 and direction < 0) or (score < 0 and direction > 0):
+            # A minority family is a close target, never an offsetting new position.
+            targets[bull] = 0.0
+            targets[bear] = 0.0
+            continue
+        selected_symbol = bull if direction > 0 else bear
+        other_symbol = bear if direction > 0 else bull
+        selected_fraction = min(
+            ETF_LEG_CAP_FRAC,
+            ETF_BASE_FRAC + ETF_CONFIDENCE_EXTRA_FRAC * confidence_fraction(score, volatility),
+        )
         selected_by_family[family_name] = selected_symbol
-        active.append((family_name, family, selected_fraction, selected_side))
+        active.append((family_name, family, selected_fraction, "bull" if direction > 0 else "bear"))
         targets[other_symbol] = 0.0
-        targets[selected_symbol] = equity * float(selected_fraction)
+        targets[selected_symbol] = equity * selected_fraction
 
     allow_buys = not unknown_exposure
     available = max(0.0, ETF_GROSS_CAP_FRAC * equity - fixed_exposure)
@@ -892,8 +914,7 @@ def family_targets(
             selected_symbol = str(family["bull"] if selected_side == "bull" else family["bear"])
             targets[selected_symbol] *= scale
     if unknown_exposure:
-        # The budget cannot be computed from stale marks; preserve via targets only as
-        # a reference and forbid every ETF buy until all held marks are fresh.
+        # Unknown existing exposure blocks additions until all held ETFs have fresh marks.
         allow_buys = False
     return targets, selected_by_family, allow_buys
 
