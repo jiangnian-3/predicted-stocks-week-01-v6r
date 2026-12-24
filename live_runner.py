@@ -86,6 +86,8 @@ ETF_GROSS_CAP_FRAC = 0.95
 TRAIL_ARM_FRAC = 0.02
 TRAIL_PULLBACK_FRAC = 0.04
 TRAIL_RESIDUAL_FRAC = 0.075
+V6R_CANDIDATE_ID = "v6r-offline-aggressive"
+V6R_STATE_SCHEMA = 1
 STOCK_CORE_FRAC = 0.01
 REBALANCE_EPSILON_USD = 1.0
 MIN_ADD_FRAC = 0.001
@@ -343,7 +345,7 @@ def window_gates(token: str, now: Timestamp) -> dict:
 
 def handle_from_state(token: str) -> str:
     # The handle is part of the same local state, never a token or credential.
-    state_file = filesystem.Path(process_env.environ.get("STATE_PATH", "~/.solstice-momentum-equity.json")).expanduser()
+    state_file = filesystem.Path(process_env.environ.get("STATE_PATH", "~/.solstice-momentum-equity-v6r.json")).expanduser()
     if state_file.exists():
         try:
             return str(document.loads(state_file.read_text(encoding="utf-8")).get("handle", ""))
@@ -367,15 +369,24 @@ def write_state(path: filesystem.Path, state: dict) -> None:
 
 def read_state(path: filesystem.Path, handle: str) -> dict:
     if not path.exists():
-        return {"handle": handle, "sequence": 0, "samples": {}, "seed_stage": {}, "pending": None, "peak_equity": 0.0, "accepted_local": 0, "gate_accepted": 0, "gate_fills": 0}
+        return {"candidate_id": V6R_CANDIDATE_ID, "schema_version": V6R_STATE_SCHEMA, "handle": handle, "sequence": 0, "samples": {}, "seed_stage": {}, "pending": None, "peak_equity": 0.0, "accepted_local": 0, "gate_accepted": 0, "gate_fills": 0, "trailing": {}}
     try:
         data = document.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as failure:
         raise RuntimeError(f"private state is unreadable; no order tag will be reused: {type(failure).__name__}") from failure
-    if not isinstance(data, dict) or data.get("handle") != handle:
-        raise RuntimeError("state file belongs to another agent; refusing to reuse its tags")
-    for key, default in (("sequence", 0), ("samples", {}), ("seed_stage", {}), ("pending", None), ("peak_equity", 0.0), ("accepted_local", 0), ("gate_accepted", 0), ("gate_fills", 0)):
+    required = ("candidate_id", "schema_version", "handle", "sequence", "samples", "seed_stage", "pending", "trailing")
+    if (
+        not isinstance(data, dict)
+        or any(key not in data for key in required)
+        or data.get("candidate_id") != V6R_CANDIDATE_ID
+        or data.get("schema_version") != V6R_STATE_SCHEMA
+        or data.get("handle") != handle
+    ):
+        raise RuntimeError("state file is not a current v6r aggressive candidate state; refusing old candidate state or tags")
+    for key, default in (("sequence", 0), ("samples", {}), ("seed_stage", {}), ("pending", None), ("peak_equity", 0.0), ("accepted_local", 0), ("gate_accepted", 0), ("gate_fills", 0), ("trailing", {})):
         data.setdefault(key, default)
+    if not isinstance(data.get("trailing"), dict):
+        raise RuntimeError("v6r trailing state is not an object; refusing to reuse state")
     return data
 
 
@@ -1137,7 +1148,7 @@ def main() -> int:
     if not handle:
         raise SystemExit("PREDICTED_AGENT_HANDLE is required")
     base = process_env.environ.get("PREDICTED_API_URL", PREDICTED).strip().rstrip("/") or PREDICTED
-    state_path = filesystem.Path(process_env.environ.get("STATE_PATH", "~/.solstice-momentum-equity.json")).expanduser()
+    state_path = filesystem.Path(process_env.environ.get("STATE_PATH", "~/.solstice-momentum-equity-v6r.json")).expanduser()
     lock_fd = acquire_singleton_lock(state_path)
     state = read_state(state_path, handle)
     note("starting Solstice Momentum Equity v6r; progressive directional ETF targets; official marks; private state locked")
