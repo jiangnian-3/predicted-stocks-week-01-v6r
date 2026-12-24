@@ -430,7 +430,30 @@ def momentum(trail: list, daily_move: float, observed_at: float | None = None) -
     return score, vol
 
 
+def relative_strength(scores: dict[str, tuple[float, float]]) -> dict[str, tuple[float, float]]:
+    """Blend raw proxy with cross-sectional and coarse sector-relative returns."""
+    if not scores:
+        return {}
+    global_mid = float(statistics.median(value[0] for value in scores.values()))
+    groups = {
+        "semiconductor": ("NVDA",),
+        "mega_tech": ("AAPL", "MSFT", "ORCL", "META"),
+    }
+    group_medians = {}
+    for name, members in groups.items():
+        values = [scores[s][0] for s in members if s in scores]
+        if values:
+            group_medians[name] = float(statistics.median(values))
+    out = {}
+    for ticker, (score, vol) in scores.items():
+        group = "semiconductor" if ticker == "NVDA" else "mega_tech"
+        sector_mid = group_medians.get(group, global_mid)
+        out[ticker] = (0.70 * score + 0.15 * (score - global_mid) + 0.15 * (score - sector_mid), vol)
+    return out
+
+
 def rsi14(prices: list[float]) -> float | None:
+
     """Wilder RSI on 14 completed one-step returns; no zero-volume proxy."""
     if len(prices) < 15 or any(not arithmetic.isfinite(x) or x <= 0 for x in prices[-15:]):
         return None
@@ -476,13 +499,15 @@ def trailing_guard(state: dict, family: dict, positions: dict, equity: float, fr
         item["peak"] = max(float(item.get("peak", value)), value)
         if value >= float(avg) * float(row["qty"]) * (1.0 + TRAIL_ARM_FRAC):
             item["armed"] = True
-        if item.get("armed") and value <= float(item["peak"]) * (1.0 - TRAIL_PULLBACK_FRAC):
-            return ticker
-        if fresh_signal is not None and abs(float(fresh_signal[0])) >= SIGNAL_FLIP_THRESHOLD:
-            wanted = "bull" if float(fresh_signal[0]) > 0 else "bear"
-            if wanted == side:
+        if fresh_signal is not None:
+            score = float(fresh_signal[0])
+            neutral = abs(score) < SIGNAL_ENTRY_THRESHOLD
+            opposing = abs(score) >= SIGNAL_FLIP_THRESHOLD and ((score < 0 and side == "bull") or (score > 0 and side == "bear"))
+            if neutral or opposing:
                 item["armed"] = False
                 item["peak"] = value
+        if item.get("armed") and value <= float(item["peak"]) * (1.0 - TRAIL_PULLBACK_FRAC):
+            return ticker
     return None
 
 
@@ -1041,10 +1066,8 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
                 score *= 1.10
             score *= catalyst_multiplier(1 if score > 0 else -1 if score < 0 else 0, news_counts.get(ticker, 0), calendar_near)
             scores[ticker] = (score, volatility)
-    # Cross-sectional relative strength removes the five-name basket's common move.
-    if len(scores) >= 3:
-        center = float(statistics.median(value[0] for value in scores.values()))
-        scores = {ticker: (0.75 * val[0] + 0.25 * (val[0] - center), val[1]) for ticker, val in scores.items()}
+    # Cross-sectional and coarse sector-relative strength remove common proxy moves.
+    scores = relative_strength(scores)
 
     stock_targets = stock_core_targets(equity, set(quotes))
     etf_targets, selected_by_family, allow_etf_buys = family_targets(equity, positions, scores)

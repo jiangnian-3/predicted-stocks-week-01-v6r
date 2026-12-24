@@ -23,3 +23,6 @@ node build/repo-v6r/main.ts
 ```
 
 The entrypoint determinism test uses a test-only fixture in a temporary directory; the repository itself deliberately has no bind file.
+
+## Fresh rebuild evidence
+This v6r source was rebuilt in a separate builder session after the prior v6 refinement record was lost to a VM restart. The session export is preserved at `build/v6r-builder-session-89d3dd9d.jsonl` for bundle review; it is a raw harness record, not a substitute for the official kit bundle. It contains a transport-error termination, so a real bundle must still be generated and checked from a complete recognized run before submission.
