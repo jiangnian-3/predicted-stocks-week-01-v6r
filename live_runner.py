@@ -90,6 +90,8 @@ TRAIL_RESIDUAL_FRAC = 0.05
 V6R_CANDIDATE_ID = "v6r-offline-aggressive"
 V6R_STATE_SCHEMA = 1
 STOCK_CORE_FRAC = 0.01
+STOCK_OVERLAY_CAP_FRAC = 0.35
+STOCK_OVERLAY_NAME_CAP_FRAC = 0.12
 REBALANCE_EPSILON_USD = 1.0
 MIN_ADD_FRAC = 0.001
 
@@ -919,12 +921,42 @@ def family_targets(
     return targets, selected_by_family, allow_buys
 
 
-def stock_core_targets(equity: float, fresh_symbols: set[str]) -> dict[str, float]:
+def stock_core_targets(
+    equity: float,
+    fresh_symbols: set[str],
+    scores: dict[str, tuple[float, float]] | None = None,
+) -> dict[str, float]:
+    """Keep a small core, then add a long-only inverse-vol overlay to positive leaders."""
     if not arithmetic.isfinite(equity) or equity <= 0:
         return {}
-    # Keep a small long core whenever the underlying quote is fresh; its momentum
-    # may still be warming, but a temporary score gap does not liquidate the core.
-    return {symbol: equity * STOCK_CORE_FRAC for symbol in SYMBOL_SET if symbol in fresh_symbols}
+    symbols = [symbol for symbol in SYMBOL_SET if symbol in fresh_symbols]
+    targets = {symbol: equity * STOCK_CORE_FRAC for symbol in symbols}
+    if not scores or not symbols:
+        return targets
+    positive = []
+    for symbol in symbols:
+        value = scores.get(symbol)
+        if not isinstance(value, tuple) or len(value) != 2:
+            continue
+        score, volatility = float(value[0]), float(value[1])
+        if arithmetic.isfinite(score) and arithmetic.isfinite(volatility) and volatility > 0 and score > SIGNAL_ENTRY_THRESHOLD:
+            positive.append((symbol, score, volatility))
+    if not positive:
+        return targets
+    # Expand only when the cross-sectional signal has positive breadth; this is
+    # aggressive but does not create synthetic shorts from a long-only stock API.
+    gross = STOCK_OVERLAY_CAP_FRAC
+    spare = max(0.0, gross - STOCK_CORE_FRAC * len(symbols)) * equity
+    factors = {symbol: max(score, SIGNAL_ENTRY_THRESHOLD) / max(volatility, 0.0008) for symbol, score, volatility in positive}
+    total = sum(factors.values())
+    if total <= 0:
+        return targets
+    for symbol, factor in factors.items():
+        targets[symbol] = min(
+            equity * STOCK_OVERLAY_NAME_CAP_FRAC,
+            targets[symbol] + spare * factor / total,
+        )
+    return targets
 
 
 def current_quantity(ticker: str, positions: dict[str, dict[str, float | bool]]) -> float:
@@ -1114,7 +1146,7 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
     # Cross-sectional and coarse sector-relative strength remove common proxy moves.
     scores = relative_strength(scores)
 
-    stock_targets = stock_core_targets(equity, set(quotes))
+    stock_targets = stock_core_targets(equity, set(quotes), scores)
     etf_targets, selected_by_family, allow_etf_buys = family_targets(equity, positions, scores)
     # A trailing stop only trims the armed ETF family; fresh marks are required.
     for family_name, family in ETF_FAMILIES.items():
