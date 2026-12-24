@@ -306,13 +306,22 @@ def position_book(positions_doc: dict, now: float) -> dict[str, dict[str, float 
             and marked_at is not None
             and -MAX_MARK_FUTURE_SKEW <= age <= MAX_MARK_AGE
         )
+        # The official Position schema calls this decimal-string field `avg_cost`.
+        # Normalize once here so position guards do not silently ignore live positions.
+        raw_avg_cost = row.get("avg_cost", row.get("avg_entry_price", row.get("avg_price")))
+        try:
+            avg_entry_price = float(raw_avg_cost)
+        except (TypeError, ValueError, OverflowError):
+            avg_entry_price = float("nan")
+        if not arithmetic.isfinite(avg_entry_price) or avg_entry_price <= 0:
+            avg_entry_price = 0.0
         positions[ticker] = {
             "qty": quantity,
             "mark_price": mark_price if mark_valid else 0.0,
             "marked_at": marked_at if marked_at is not None else 0.0,
             "mark_age": age if arithmetic.isfinite(age) else 0.0,
             "mark_valid": bool(mark_valid),
-            "avg_entry_price": row.get("avg_entry_price", row.get("avg_price")),
+            "avg_entry_price": avg_entry_price,
         }
     return positions
 
