@@ -509,7 +509,11 @@ def trailing_guard(state: dict, family: dict, positions: dict, equity: float, fr
     guards = state.setdefault("trailing", {})
     for side, ticker in (("bull", family["bull"]), ("bear", family["bear"])):
         row = positions.get(ticker)
-        if not isinstance(row, dict) or float(row.get("qty", 0.0)) <= 0 or not row.get("mark_valid"):
+        if not isinstance(row, dict) or float(row.get("qty", 0.0)) <= 0:
+            # A later re-entry is a new trade, not an extension of an old leg's peak.
+            guards.pop(ticker, None)
+            continue
+        if not row.get("mark_valid"):
             continue
         value = float(row["qty"]) * float(row["mark_price"])
         avg = row.get("avg_entry_price")
