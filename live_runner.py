@@ -422,8 +422,13 @@ def add_observation(
         samples[ticker] = trail[-72:]
 
 
-def momentum(trail: list, daily_move: float, observed_at: float | None = None) -> tuple[float, float] | None:
-    """Blend 5m/15m/45m returns with daily change; volatility normalizes confidence."""
+def momentum(
+    trail: list,
+    daily_move: float,
+    observed_at: float | None = None,
+    short_horizon: bool = False,
+) -> tuple[float, float] | None:
+    """Blend completed 5m/15m/45m returns and daily change; optionally tilt to fast tape."""
     points: list[tuple[float, float]] = []
     for pair in trail:
         if not isinstance(pair, list) or len(pair) != 2:
@@ -456,7 +461,11 @@ def momentum(trail: list, daily_move: float, observed_at: float | None = None) -
     micro = last / past5[1] - 1.0
     fast = last / past15[1] - 1.0
     slow = last / past45[1] - 1.0
-    score = 0.20 * micro + 0.25 * fast + 0.40 * slow + 0.15 * daily_move
+    if short_horizon:
+        # Deliberate final-hour high-variance tilt; no alpha claim without a replay.
+        score = 0.50 * micro + 0.30 * fast + 0.10 * slow + 0.10 * daily_move
+    else:
+        score = 0.20 * micro + 0.25 * fast + 0.40 * slow + 0.15 * daily_move
     sample_returns = []
     for i in range(1, len(fresh)):
         after_at, after_price = fresh[i]
@@ -1314,7 +1323,10 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
     features = {ticker: biquote_bar_features(ticker, now) for ticker in quotes}
     news_counts, calendar_near = catalyst_counts(now)
     for ticker, quote in quotes.items():
-        value = momentum(state["samples"].get(ticker, []), quote["daily"], moment)
+        value = momentum(
+            state["samples"].get(ticker, []), quote["daily"], moment,
+            short_horizon=allin_active,
+        )
         if value is not None:
             score, volatility = value
             # RSI reversal is admitted only when 45m trend is already directional.
