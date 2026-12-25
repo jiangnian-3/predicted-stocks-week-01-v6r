@@ -406,10 +406,17 @@ def read_state(path: filesystem.Path, handle: str) -> dict:
     return data
 
 
-def add_observation(samples: dict, quotes: dict[str, dict[str, float]], moment: float) -> None:
+def add_observation(
+    samples: dict,
+    quotes: dict[str, dict[str, float]],
+    moment: float,
+    sample_gap: float = SAMPLE_GAP,
+) -> None:
+    """Append no faster than the selected cadence, retaining a bounded private trail."""
+    gap = max(1.0, float(sample_gap))
     for ticker, quote in quotes.items():
         trail = samples.setdefault(ticker, [])
-        if trail and moment - float(trail[-1][0]) < SAMPLE_GAP - 20:
+        if trail and moment - float(trail[-1][0]) < gap - min(20.0, gap * 0.10):
             continue
         trail.append([moment, quote["mid"]])
         samples[ticker] = trail[-72:]
@@ -450,7 +457,17 @@ def momentum(trail: list, daily_move: float, observed_at: float | None = None) -
     fast = last / past15[1] - 1.0
     slow = last / past45[1] - 1.0
     score = 0.20 * micro + 0.25 * fast + 0.40 * slow + 0.15 * daily_move
-    sample_returns = [fresh[i][1] / fresh[i - 1][1] - 1.0 for i in range(1, len(fresh)) if fresh[i - 1][1] > 0]
+    sample_returns = []
+    for i in range(1, len(fresh)):
+        after_at, after_price = fresh[i]
+        before_at, before_price = min(fresh[:i], key=lambda pair: abs(pair[0] - (after_at - SAMPLE_GAP)))
+        interval = after_at - before_at
+        if abs(interval - SAMPLE_GAP) > 180 or before_price <= 0:
+            continue
+        # Use rolling returns over the same five-minute horizon for either the normal
+        # or one-minute final-hour sample cadence. This avoids scaling each one-minute
+        # return independently, which can misstate confidence under smooth trends.
+        sample_returns.append(arithmetic.log(after_price / before_price))
     vol = max(0.0008, arithmetic.sqrt(sum(value * value for value in sample_returns) / max(1, len(sample_returns))))
     if not arithmetic.isfinite(score) or not arithmetic.isfinite(vol):
         return None
@@ -1242,6 +1259,7 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
     if not in_nyse_session(now):
         note("NYSE closed; polling continues, no trade sent")
         return
+    allin_active = final_allin_armed(now, commit8=commit_from_env())
 
     # Positions are read exactly once in the cycle. Their own official marks are the
     # only prices used for existing positions and sell sizing.
@@ -1260,7 +1278,10 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
         # A Biquote outage removes fresh signals, not the book snapshot or pending state.
         quotes = {}
         note(f"signal_feed_unavailable error={type(failure).__name__}; preserving unscored families")
-    add_observation(state.setdefault("samples", {}), quotes, moment)
+    add_observation(
+        state.setdefault("samples", {}), quotes, moment,
+        sample_gap=60.0 if allin_active else SAMPLE_GAP,
+    )
     state["peak_equity"] = max(float(state.get("peak_equity") or equity), equity)
 
     try:
@@ -1281,7 +1302,6 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
         return
 
     state["ticks"] = int(state.get("ticks", 0)) + 1
-    allin_active = final_allin_armed(now, commit8=commit_from_env())
     if not allin_active:
         held_etf_mark_invalid = any(
             current_quantity(ticker, positions) > 0 and not bool(positions.get(ticker, {}).get("mark_valid"))
