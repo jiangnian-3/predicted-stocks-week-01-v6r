@@ -1055,26 +1055,30 @@ def cap_target_additions(
         bp = equity
     cap = min(equity * TOTAL_GROSS_CAP_FRAC, bp)
     current_gross = 0.0
+    known_gross = True
     for ticker in positions:
         value = current_value(ticker, positions)
         if value is None:
-            return stocks, etfs, False
+            # Stale held assets are unknown exposure, never a zero-dollar placeholder.
+            known_gross = False
+            continue
         current_gross += value
     additions = []
     for targets in (stocks, etfs):
         for ticker, target in targets.items():
             current = current_value(ticker, positions)
             if current is None:
-                return stocks, etfs, False
+                known_gross = False
+                continue
             if target > current:
                 additions.append((targets, ticker, target - current, current))
     requested = sum(item[2] for item in additions)
-    available = max(0.0, cap - current_gross)
+    available = max(0.0, cap - current_gross) if known_gross else 0.0
     if requested > available and requested > 0:
         scale = available / requested
         for targets, ticker, amount, current in additions:
             targets[ticker] = current + amount * scale
-    return stocks, etfs, True
+    return stocks, etfs, known_gross
 
 
 def stock_core_targets(
