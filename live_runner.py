@@ -92,6 +92,10 @@ V6R_STATE_SCHEMA = 1
 STOCK_CORE_FRAC = 0.01
 STOCK_OVERLAY_CAP_FRAC = 0.35
 STOCK_OVERLAY_NAME_CAP_FRAC = 0.12
+TOTAL_GROSS_CAP_FRAC = ETF_GROSS_CAP_FRAC + STOCK_OVERLAY_CAP_FRAC
+FINAL_ALLIN_START = Timestamp(2026, 12, 30, 20, 0, tzinfo=UTC)
+FINAL_ALLIN_END = Timestamp(2026, 12, 30, 21, 0, tzinfo=UTC)
+FINAL_ALLIN_DECISION_MAX_AGE = 300
 REBALANCE_EPSILON_USD = 1.0
 MIN_ADD_FRAC = 0.001
 
@@ -556,6 +560,65 @@ def commit_from_env() -> str:
     return value
 
 
+def parse_utc(value: object) -> Timestamp | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = Timestamp.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def final_allin_armed(
+    now: Timestamp,
+    path: filesystem.Path | None = None,
+    commit8: str | None = None,
+) -> bool:
+    """Fail closed unless a fresh, protected off-paid decision arms this exact commit."""
+    if now.tzinfo is None:
+        return False
+    now = now.astimezone(UTC)
+    if not (FINAL_ALLIN_START <= now < FINAL_ALLIN_END):
+        return False
+    if path is None:
+        configured = process_env.environ.get("FINAL_ALLIN_TRIGGER", "").strip()
+        path = filesystem.Path(configured).expanduser() if configured else filesystem.Path(__file__).resolve().parent.parent / ".final-allin-trigger.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        info = path.stat()
+        if info.st_mode & 0o077:
+            return False
+        data = document.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    expected = (commit8 or process_env.environ.get("RACE_COMMIT8", "")).strip().lower()
+    if len(expected) != 8 or data.get("commit8") != expected:
+        return False
+    if data.get("competition") != "predicted-stocks-week-01" or data.get("decision") != "all_in":
+        return False
+    as_of, decided = parse_utc(data.get("official_as_of")), parse_utc(data.get("decided_at"))
+    if as_of is None or decided is None or as_of > decided or decided > now or decided < FINAL_ALLIN_START:
+        return False
+    if (decided - as_of).total_seconds() > FINAL_ALLIN_DECISION_MAX_AGE:
+        return False
+    rank, best_mppm, cutoff = data.get("best_prize_rank"), data.get("best_mppm_gamma10"), data.get("rank25_mppm_gamma10")
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank < 1:
+        return False
+    try:
+        best_mppm, cutoff = float(best_mppm), float(cutoff)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not arithmetic.isfinite(best_mppm) or not arithmetic.isfinite(cutoff) or cutoff <= 0:
+        return False
+    return rank > 25 or best_mppm <= 0
+
+
 def response_order(reply: dict) -> dict:
     order_record = reply.get("order", {}) if isinstance(reply, dict) else {}
     return order_record if isinstance(order_record, dict) else {}
@@ -921,6 +984,99 @@ def family_targets(
     return targets, selected_by_family, allow_buys
 
 
+def final_allin_family_targets(
+    equity: float,
+    positions: dict[str, dict[str, float | bool]],
+    scores: dict[str, tuple[float, float]],
+) -> tuple[dict[str, float], dict[str, str], bool]:
+    """Final-hour gamble: allocate up to 45% equity per signal-led ETF family."""
+    if not arithmetic.isfinite(equity) or equity <= 0:
+        return {}, {}, False
+    targets: dict[str, float] = {}
+    selected: dict[str, str] = {}
+    active: list[tuple[str, dict, str]] = []
+    fixed_exposure = 0.0
+    unknown = False
+    for name, family in ETF_FAMILIES.items():
+        bull, bear = str(family["bull"]), str(family["bear"])
+        bull_value, bear_value = current_value(bull, positions), current_value(bear, positions)
+        if bull_value is None or bear_value is None:
+            unknown = True
+            continue
+        signal = aggregate_signal(scores, family)
+        if signal is None or abs(signal[0]) < SIGNAL_ENTRY_THRESHOLD:
+            fixed_exposure += bull_value + bear_value
+            continue
+        score = float(signal[0])
+        side = "bull" if score > 0 else "bear"
+        current_side = None
+        if bull_value > max(equity * 0.01, REBALANCE_EPSILON_USD) and bull_value > bear_value * 1.5:
+            current_side = "bull"
+        elif bear_value > max(equity * 0.01, REBALANCE_EPSILON_USD) and bear_value > bull_value * 1.5:
+            current_side = "bear"
+        if current_side and side != current_side and abs(score) < SIGNAL_FLIP_THRESHOLD:
+            side = current_side
+            fixed_exposure += max(bull_value, bear_value)
+            selected[name] = bull if side == "bull" else bear
+            targets[bear if side == "bull" else bull] = 0.0
+            continue
+        chosen = bull if side == "bull" else bear
+        other = bear if side == "bull" else bull
+        selected[name] = chosen
+        active.append((name, family, side))
+        targets[other] = 0.0
+        targets[chosen] = equity * 0.45
+    available = max(0.0, ETF_GROSS_CAP_FRAC * equity - fixed_exposure)
+    requested = sum(targets.get(str(f["bull"] if side == "bull" else f["bear"]), 0.0) for _, f, side in active)
+    if requested > available + 1e-6 and requested > 0:
+        scale = available / requested
+        for _, family, side in active:
+            symbol = str(family["bull"] if side == "bull" else family["bear"])
+            targets[symbol] *= scale
+    return targets, selected, not unknown
+
+
+def cap_target_additions(
+    equity: float,
+    buying_power: object,
+    positions: dict[str, dict[str, float | bool]],
+    stock_targets: dict[str, float],
+    etf_targets: dict[str, float],
+) -> tuple[dict[str, float], dict[str, float], bool]:
+    """Scale only adds to the lesser of the combined gross cap and official buying power."""
+    stocks, etfs = dict(stock_targets), dict(etf_targets)
+    if not arithmetic.isfinite(equity) or equity <= 0:
+        return stocks, etfs, False
+    try:
+        bp = float(buying_power)
+    except (TypeError, ValueError, OverflowError):
+        bp = equity  # no verified margin field: stay within equity, never guess leverage.
+    if not arithmetic.isfinite(bp) or bp <= 0:
+        bp = equity
+    cap = min(equity * TOTAL_GROSS_CAP_FRAC, bp)
+    current_gross = 0.0
+    for ticker in positions:
+        value = current_value(ticker, positions)
+        if value is None:
+            return stocks, etfs, False
+        current_gross += value
+    additions = []
+    for targets in (stocks, etfs):
+        for ticker, target in targets.items():
+            current = current_value(ticker, positions)
+            if current is None:
+                return stocks, etfs, False
+            if target > current:
+                additions.append((targets, ticker, target - current, current))
+    requested = sum(item[2] for item in additions)
+    available = max(0.0, cap - current_gross)
+    if requested > available and requested > 0:
+        scale = available / requested
+        for targets, ticker, amount, current in additions:
+            targets[ticker] = current + amount * scale
+    return stocks, etfs, True
+
+
 def stock_core_targets(
     equity: float,
     fresh_symbols: set[str],
@@ -1024,6 +1180,7 @@ def candidate_changes(
     etf_targets: dict[str, float],
     selected_by_family: dict[str, str],
     allow_etf_buys: bool,
+    allow_all_buys: bool = True,
 ) -> list[tuple[float, str, float, float]]:
     changes: list[tuple[float, str, float, float]] = []
     all_targets = dict(stock_targets)
@@ -1045,6 +1202,8 @@ def candidate_changes(
             continue
         change = float(target) - value
         if abs(change) <= REBALANCE_EPSILON_USD:
+            continue
+        if change > 0 and not allow_all_buys:
             continue
         if ticker in ETF_SYMBOLS and change > 0 and not allow_etf_buys:
             continue
@@ -1118,12 +1277,14 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
         return
 
     state["ticks"] = int(state.get("ticks", 0)) + 1
-    held_etf_mark_invalid = any(
-        current_quantity(ticker, positions) > 0 and not bool(positions.get(ticker, {}).get("mark_valid"))
-        for ticker in ETF_SYMBOLS
-    )
-    if seed_probe(state, path, token, equity, positions, allow_etf_seeds=not held_etf_mark_invalid, base=base):
-        return
+    allin_active = final_allin_armed(now, commit8=commit_from_env())
+    if not allin_active:
+        held_etf_mark_invalid = any(
+            current_quantity(ticker, positions) > 0 and not bool(positions.get(ticker, {}).get("mark_valid"))
+            for ticker in ETF_SYMBOLS
+        )
+        if seed_probe(state, path, token, equity, positions, allow_etf_seeds=not held_etf_mark_invalid, base=base):
+            return
 
     scores: dict[str, tuple[float, float]] = {}
     features = {ticker: biquote_bar_features(ticker, now) for ticker in quotes}
@@ -1147,16 +1308,25 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
     scores = relative_strength(scores)
 
     stock_targets = stock_core_targets(equity, set(quotes), scores)
-    etf_targets, selected_by_family, allow_etf_buys = family_targets(equity, positions, scores)
-    # A trailing stop only trims the armed ETF family; fresh marks are required.
-    for family_name, family in ETF_FAMILIES.items():
-        signal = aggregate_signal(scores, family)
-        stopped = trailing_guard(state, family, positions, equity, signal)
-        if stopped:
-            peer = str(family["bear"] if stopped == family["bull"] else family["bull"])
-            etf_targets[stopped] = min(etf_targets.get(stopped, 0.0), equity * TRAIL_RESIDUAL_FRAC)
-            etf_targets[peer] = 0.0
-            selected_by_family.pop(family_name, None)
+    if allin_active:
+        etf_targets, selected_by_family, allow_etf_buys = final_allin_family_targets(equity, positions, scores)
+    else:
+        etf_targets, selected_by_family, allow_etf_buys = family_targets(equity, positions, scores)
+    stock_targets, etf_targets, allow_all_buys = cap_target_additions(
+        equity, account.get("buying_power"), positions, stock_targets, etf_targets
+    )
+    if allin_active:
+        note("final_allin=armed; independent family directions; combined gross budget capped by official buying power")
+    else:
+        # Ordinary mode keeps the per-family trailing guard; final-hour mode follows its trigger decision.
+        for family_name, family in ETF_FAMILIES.items():
+            signal = aggregate_signal(scores, family)
+            stopped = trailing_guard(state, family, positions, equity, signal)
+            if stopped:
+                peer = str(family["bear"] if stopped == family["bull"] else family["bull"])
+                etf_targets[stopped] = min(etf_targets.get(stopped, 0.0), equity * TRAIL_RESIDUAL_FRAC)
+                etf_targets[peer] = 0.0
+                selected_by_family.pop(family_name, None)
     changes = candidate_changes(
         equity,
         positions,
@@ -1164,6 +1334,7 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
         etf_targets,
         selected_by_family,
         allow_etf_buys,
+        allow_all_buys,
     )
     if not changes:
         note(
