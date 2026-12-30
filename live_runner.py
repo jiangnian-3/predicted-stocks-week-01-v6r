@@ -61,6 +61,7 @@ TRADE_SYMBOLS = SYMBOL_SET + ETF_SYMBOLS
 EASTERN = Region("America/New_York")
 UTC = _timezone.utc
 SESSION_OPEN = WallTime(9, 30)
+ORB_OPEN_RANGE_TIMES = (WallTime(9, 30), WallTime(9, 35), WallTime(9, 40))
 SESSION_CLOSE = WallTime(16, 0)
 SHORT_CLOSE = {"2026-12-24": WallTime(13, 0)}
 MARKET_HOLIDAYS = {"2026-12-25"}
@@ -70,6 +71,7 @@ MAX_MARK_AGE = 120
 MAX_MARK_FUTURE_SKEW = 5
 POLL_GAP = 60
 SAMPLE_GAP = 300
+BIQUOTE_BAR_SECONDS = 300
 MOMENTUM_LOOKBACK = 4200  # anchors span 15m/45m while retaining missed samples.
 MOMENTUM_HORIZON_TOLERANCE = 420  # reject anchors more than 7m away from their intended horizon.
 MAX_SIGNAL_SAMPLE_AGE = 420
@@ -171,7 +173,10 @@ def quote_grid() -> dict[str, dict[str, float]]:
         try:
             midpoint = float(row["mid"])
             age = float(row["quoteAgeSeconds"])
-            seen = Timestamp.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00")).timestamp()
+            seen_at = Timestamp.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00"))
+            if seen_at.tzinfo is None:
+                continue  # A timezone-less provider timestamp is ambiguous; never guess host-local time.
+            seen = seen_at.timestamp()
             daily_move = float(row.get("dayDiffPercent", 0.0)) / 100.0
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
@@ -198,20 +203,43 @@ def biquote_bar_features(symbol: str, now: Timestamp) -> dict:
             if not isinstance(row, dict) or row.get("isOpen") is True:
                 continue
             try:
-                at = Timestamp.fromisoformat(str(row.get("timestamp", row.get("time", ""))).replace("Z", "+00:00"))
+                bar_time = row.get("openTime") or row.get("timestamp") or row.get("time", "")
+                at = Timestamp.fromisoformat(str(bar_time).replace("Z", "+00:00"))
                 close, high, low = float(row["close"]), float(row["high"]), float(row["low"])
             except (ValueError, TypeError, KeyError):
                 continue
-            if at.tzinfo is None or not all(arithmetic.isfinite(v) and v > 0 for v in (close, high, low)):
+            if (
+                at.tzinfo is None
+                or at > now
+                or (now - at).total_seconds() < BIQUOTE_BAR_SECONDS
+                or not all(arithmetic.isfinite(v) and v > 0 for v in (close, high, low))
+            ):
                 continue
             bars.append((at, close, high, low))
         bars.sort(key=lambda item: item[0])
         if len(bars) >= 6:
-            day_bars = [b for b in bars if b[0].astimezone(EASTERN).date() == now.astimezone(EASTERN).date()]
-            if len(day_bars) >= 6:
-                opening = day_bars[:3]
-                after = day_bars[3:]
-                result["orb"] = opening_range_breakout([b[1] for b in after], max(b[2] for b in opening), min(b[3] for b in opening))
+            today = now.astimezone(EASTERN).date()
+            session_close = SHORT_CLOSE.get(today.isoformat(), SESSION_CLOSE)
+            regular = [
+                bar for bar in bars
+                if bar[0].astimezone(EASTERN).date() == today
+                and SESSION_OPEN <= bar[0].astimezone(EASTERN).time().replace(tzinfo=None) < session_close
+            ]
+            opening = [
+                bar for bar in regular
+                if bar[0].astimezone(EASTERN).time().replace(tzinfo=None) in ORB_OPEN_RANGE_TIMES
+            ]
+            opening_times = tuple(bar[0].astimezone(EASTERN).time().replace(tzinfo=None) for bar in opening)
+            if opening_times == ORB_OPEN_RANGE_TIMES:
+                after = [bar for bar in regular if bar[0] > opening[-1][0]]
+                recent = after[-3:]
+                if len(recent) == 3 and all(
+                    (recent[i][0] - recent[i - 1][0]).total_seconds() == BIQUOTE_BAR_SECONDS
+                    for i in (1, 2)
+                ):
+                    result["orb"] = opening_range_breakout(
+                        [bar[1] for bar in after], max(bar[2] for bar in opening), min(bar[3] for bar in opening)
+                    )
             result["rsi"] = rsi14([b[1] for b in bars])
     except Exception:
         return result
@@ -278,25 +306,21 @@ def parse_marked_at(value: object) -> float | None:
 def position_book(positions_doc: dict, now: float) -> dict[str, dict[str, float | bool]]:
     """Index holdings and validate their own official predicted.gg marks."""
     positions: dict[str, dict[str, float | bool]] = {}
-    items = positions_doc.get("items", [])
+    items = positions_doc.get("items")
     if not isinstance(items, list):
-        return positions
+        raise ValueError("positions response has no items list")
     for row in items:
         if not isinstance(row, dict):
-            continue
+            raise ValueError("positions response has a malformed item")
         ticker = str(row.get("symbol", "")).strip().upper()
         if not ticker:
-            continue
+            raise ValueError("positions response has an item without a symbol")
         try:
-            quantity = float(row.get("qty", 0.0))
-        except (TypeError, ValueError, OverflowError):
-            if ticker in TRADE_SYMBOLS:
-                raise ValueError(f"invalid quantity for tracked position {ticker}")
-            continue
+            quantity = float(row.get("qty"))
+        except (TypeError, ValueError, OverflowError) as failure:
+            raise ValueError(f"invalid quantity for position {ticker}") from failure
         if not arithmetic.isfinite(quantity):
-            if ticker in TRADE_SYMBOLS:
-                raise ValueError(f"non-finite quantity for tracked position {ticker}")
-            continue
+            raise ValueError(f"non-finite quantity for position {ticker}")
         if quantity < 0:
             if ticker in TRADE_SYMBOLS:
                 raise ValueError(f"short position unsupported for tracked instrument {ticker}")
@@ -675,7 +699,7 @@ def settle_response(state: dict, path: filesystem.Path, reply: dict, now: float,
         write_state(path, state)
         note(f"{source}_fill symbol={ticker} tag={tag} order_status=filled")
         return "filled"
-    if status in {"cancelled", "rejected", "expired"}:
+    if status in {"cancelled", "canceled", "rejected", "expired"}:
         release_pending(state, path, pending, now, str(order.get("reason") or status))
         note(f"{source}_terminal symbol={pending.get('symbol')} status={status}; cooldown=300s")
         return "terminal"
@@ -825,7 +849,7 @@ def reconcile(state: dict, path: filesystem.Path, token: str, base: str, now: fl
             write_state(path, state)
             note(f"reconciled_fill symbol={ticker} tag={tag} order_status=filled")
             return "filled"
-        if pending["status"] in {"cancelled", "rejected", "expired"}:
+        if pending["status"] in {"cancelled", "canceled", "rejected", "expired"}:
             release_pending(state, path, pending, now, str(order.get("reason") or pending["status"]))
             note(f"order_terminal symbol={pending.get('symbol')} status={pending.get('status')}; cooldown=300s")
             return "terminal"
@@ -901,7 +925,7 @@ def confidence_fraction(score: float, volatility: float) -> float:
 
 
 def family_target_values(equity: float, score: float, volatility: float) -> tuple[dict[str, float], str | None]:
-    """Return the selected 6-18% leg and 0.1% opposite probe for one family."""
+    """Return the confidence-scaled selected leg and no opposing probe for one family."""
     if not arithmetic.isfinite(score) or abs(score) < 1e-12:
         return {}, None
     confidence = confidence_fraction(score, volatility)
@@ -1077,8 +1101,10 @@ def cap_target_additions(
         bp = float(buying_power)
     except (TypeError, ValueError, OverflowError):
         bp = equity  # no verified margin field: stay within equity, never guess leverage.
-    if not arithmetic.isfinite(bp) or bp <= 0:
-        bp = equity
+    if not arithmetic.isfinite(bp):
+        bp = equity  # no verified margin field: stay within equity, never guess leverage.
+    else:
+        bp = max(0.0, bp)  # a reported zero/negative balance is a real no-buy limit.
     cap = min(equity * TOTAL_GROSS_CAP_FRAC, bp)
     current_gross = 0.0
     known_gross = True
