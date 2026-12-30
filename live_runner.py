@@ -98,6 +98,8 @@ TOTAL_GROSS_CAP_FRAC = ETF_GROSS_CAP_FRAC + STOCK_OVERLAY_CAP_FRAC
 FINAL_ALLIN_START = Timestamp(2026, 12, 30, 20, 0, tzinfo=UTC)
 FINAL_ALLIN_END = Timestamp(2026, 12, 30, 21, 0, tzinfo=UTC)
 FINAL_ALLIN_DECISION_MAX_AGE = 300
+FINAL_ALLIN_FALLBACK_MAX_AGE = MAX_SIGNAL_SAMPLE_AGE
+FINAL_ALLIN_FALLBACK_VOLATILITY = 0.0008
 REBALANCE_EPSILON_USD = 1.0
 MIN_ADD_FRAC = 0.001
 
@@ -423,7 +425,7 @@ def read_state(path: filesystem.Path, handle: str) -> dict:
         or data.get("handle") != handle
     ):
         raise RuntimeError("state file is not a current v6r aggressive candidate state; refusing old candidate state or tags")
-    for key, default in (("sequence", 0), ("samples", {}), ("seed_stage", {}), ("pending", None), ("peak_equity", 0.0), ("accepted_local", 0), ("gate_accepted", 0), ("gate_fills", 0), ("trailing", {})):
+    for key, default in (("sequence", 0), ("samples", {}), ("seed_stage", {}), ("pending", None), ("peak_equity", 0.0), ("accepted_local", 0), ("gate_accepted", 0), ("gate_fills", 0), ("trailing", {}), ("last_valid_scores", {}), ("last_valid_signal_at", None)):
         data.setdefault(key, default)
     if not isinstance(data.get("trailing"), dict):
         raise RuntimeError("v6r trailing state is not an object; refusing to reuse state")
@@ -916,6 +918,152 @@ def aggregate_signal(scores: dict[str, tuple[float, float]], family: dict) -> tu
     return combined_score, max(0.0008, combined_vol)
 
 
+def strongest_family_signal(scores: dict[str, tuple[float, float]]) -> tuple[str, tuple[float, float]] | None:
+    """Return the largest-magnitude family signal; declaration order breaks ties."""
+    candidates: list[tuple[float, int, str, tuple[float, float]]] = []
+    for order, (name, family) in enumerate(ETF_FAMILIES.items()):
+        signal = aggregate_signal(scores, family)
+        if signal is None:
+            continue
+        score, volatility = float(signal[0]), float(signal[1])
+        if not arithmetic.isfinite(score) or not arithmetic.isfinite(volatility) or volatility <= 0 or abs(score) <= 1e-12:
+            continue
+        # The negative order means the first declared family wins an exact tie.
+        candidates.append((abs(score), -order, name, (score, volatility)))
+    if not candidates:
+        return None
+    _magnitude, _order, name, signal = max(candidates, key=lambda item: (item[0], item[1]))
+    return name, signal
+
+
+def final_allin_quote_proxy_scores(
+    quotes: dict[str, dict[str, float]] | None,
+    samples: dict[str, list] | None,
+    observed_at: float,
+) -> dict[str, tuple[float, float]]:
+    """Build no-new-information direction from fresh quote/previous-close data only.
+
+    ``daily`` is the provider's current-quote versus previous-close move.  If it is
+    unavailable or exactly flat, the most recent strictly older saved quote may be
+    used, but only while it is no more than the existing signal freshness window old.
+    Missing, stale, future, or non-finite inputs produce no symbol proxy.
+    """
+    if not arithmetic.isfinite(observed_at) or not isinstance(quotes, dict):
+        return {}
+    samples = samples if isinstance(samples, dict) else {}
+    out: dict[str, tuple[float, float]] = {}
+    for symbol in SYMBOL_SET:
+        row = quotes.get(symbol)
+        if not isinstance(row, dict):
+            continue
+        try:
+            midpoint = float(row.get("mid"))
+            quote_at = float(row.get("at"))
+            quote_age = float(row.get("age"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if (
+            not all(arithmetic.isfinite(value) for value in (midpoint, quote_at, quote_age))
+            or midpoint <= 0
+            or quote_age < 0
+            or quote_age > MAX_QUOTE_AGE
+            or observed_at - quote_at < -MAX_MARK_FUTURE_SKEW
+            or observed_at - quote_at > MAX_QUOTE_AGE + 30
+        ):
+            continue
+        proxy: float | None = None
+        try:
+            daily = float(row.get("daily"))
+        except (TypeError, ValueError, OverflowError):
+            daily = float("nan")
+        if arithmetic.isfinite(daily) and abs(daily) > 1e-12:
+            proxy = daily
+        if proxy is None:
+            prior: list[tuple[float, float]] = []
+            trail = samples.get(symbol, [])
+            if isinstance(trail, list):
+                for pair in trail:
+                    if not isinstance(pair, list) or len(pair) != 2:
+                        continue
+                    try:
+                        prior_at, prior_price = float(pair[0]), float(pair[1])
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if (
+                        not arithmetic.isfinite(prior_at)
+                        or not arithmetic.isfinite(prior_price)
+                        or prior_price <= 0
+                        or prior_at >= quote_at
+                        or prior_at > observed_at + MAX_MARK_FUTURE_SKEW
+                        or observed_at - prior_at > FINAL_ALLIN_FALLBACK_MAX_AGE
+                    ):
+                        continue
+                    prior.append((prior_at, prior_price))
+            if prior:
+                _prior_at, prior_price = max(prior, key=lambda pair: pair[0])
+                candidate = midpoint / prior_price - 1.0
+                if arithmetic.isfinite(candidate) and abs(candidate) > 1e-12:
+                    proxy = candidate
+        if proxy is not None and arithmetic.isfinite(proxy):
+            out[symbol] = (proxy, FINAL_ALLIN_FALLBACK_VOLATILITY)
+    return out
+
+
+def _fresh_score_map(raw: object, observed_at: float, signal_at: object) -> dict[str, tuple[float, float]]:
+    """Validate a timestamped last-signal snapshot before it can be a fallback."""
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        at = float(signal_at)
+    except (TypeError, ValueError, OverflowError):
+        return {}
+    if (
+        not arithmetic.isfinite(at)
+        or at > observed_at + MAX_MARK_FUTURE_SKEW
+        or observed_at - at > FINAL_ALLIN_FALLBACK_MAX_AGE
+    ):
+        return {}
+    out: dict[str, tuple[float, float]] = {}
+    for symbol in SYMBOL_SET:
+        item = raw.get(symbol)
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        try:
+            score, volatility = float(item[0]), float(item[1])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if arithmetic.isfinite(score) and arithmetic.isfinite(volatility) and volatility > 0 and abs(score) > 1e-12:
+            out[symbol] = (score, volatility)
+    return out
+
+
+def final_allin_fallback_signal(
+    quotes: dict[str, dict[str, float]] | None,
+    samples: dict[str, list] | None,
+    last_valid_scores: object,
+    last_valid_signal_at: object,
+    observed_at: float,
+) -> tuple[str, str, tuple[float, float]] | None:
+    """Choose a named, deterministic emergency family without inventing a signal.
+
+    Current valid quote/previous-close direction has priority.  A timestamped last
+    valid momentum snapshot is considered only when it is still inside the same
+    420-second freshness window.  The caller uses this helper only in authorized
+    final all-in mode; ordinary family selection never sees it.
+    """
+    quote_scores = final_allin_quote_proxy_scores(quotes, samples, observed_at)
+    strongest = strongest_family_signal(quote_scores)
+    if strongest is not None:
+        name, signal = strongest
+        return "quote_previous_close", name, signal
+    saved_scores = _fresh_score_map(last_valid_scores, observed_at, last_valid_signal_at)
+    strongest = strongest_family_signal(saved_scores)
+    if strongest is not None:
+        name, signal = strongest
+        return "last_valid_signal", name, signal
+    return None
+
+
 def confidence_fraction(score: float, volatility: float) -> float:
     """Bounded [0, 1] directional confidence from signal magnitude vs volatility."""
     if not arithmetic.isfinite(score) or not arithmetic.isfinite(volatility) or volatility <= 0:
@@ -1038,8 +1186,14 @@ def final_allin_family_targets(
     equity: float,
     positions: dict[str, dict[str, float | bool]],
     scores: dict[str, tuple[float, float]],
+    fallback_signal: tuple[str, tuple[float, float]] | None = None,
 ) -> tuple[dict[str, float], dict[str, str], bool]:
-    """Final-hour gamble: allocate up to 45% equity per signal-led ETF family."""
+    """Final-hour targets; fresh signals ignore the ordinary entry threshold.
+
+    When every family aggregate is absent, ``fallback_signal`` may add one named
+    family chosen by ``final_allin_fallback_signal``.  It is intentionally not a
+    general signal path and is only supplied by the armed final-hour cycle.
+    """
     if not arithmetic.isfinite(equity) or equity <= 0:
         return {}, {}, False
     targets: dict[str, float] = {}
@@ -1047,14 +1201,29 @@ def final_allin_family_targets(
     active: list[tuple[str, dict, str]] = []
     fixed_exposure = 0.0
     unknown = False
+    signals = {name: aggregate_signal(scores, family) for name, family in ETF_FAMILIES.items()}
+    if not any(signal is not None for signal in signals.values()) and fallback_signal is not None:
+        fallback_name, fallback_value = fallback_signal
+        if fallback_name in signals:
+            try:
+                fallback_score, fallback_volatility = float(fallback_value[0]), float(fallback_value[1])
+            except (TypeError, ValueError, OverflowError):
+                fallback_score, fallback_volatility = float("nan"), float("nan")
+            if (
+                arithmetic.isfinite(fallback_score)
+                and arithmetic.isfinite(fallback_volatility)
+                and fallback_volatility > 0
+                and abs(fallback_score) > 1e-12
+            ):
+                signals[fallback_name] = (fallback_score, fallback_volatility)
     for name, family in ETF_FAMILIES.items():
         bull, bear = str(family["bull"]), str(family["bear"])
         bull_value, bear_value = current_value(bull, positions), current_value(bear, positions)
         if bull_value is None or bear_value is None:
             unknown = True
             continue
-        signal = aggregate_signal(scores, family)
-        if signal is None or abs(signal[0]) < SIGNAL_ENTRY_THRESHOLD:
+        signal = signals.get(name)
+        if signal is None:
             fixed_exposure += bull_value + bear_value
             continue
         score = float(signal[0])
@@ -1084,6 +1253,19 @@ def final_allin_family_targets(
             symbol = str(family["bull"] if side == "bull" else family["bear"])
             targets[symbol] *= scale
     return targets, selected, not unknown
+
+
+def family_targets_for_mode(
+    allin_active: bool,
+    equity: float,
+    positions: dict[str, dict[str, float | bool]],
+    scores: dict[str, tuple[float, float]],
+    fallback_signal: tuple[str, tuple[float, float]] | None = None,
+) -> tuple[dict[str, float], dict[str, str], bool]:
+    """Keep the final-hour fallback behind the already-authorized mode gate."""
+    if not allin_active:
+        return family_targets(equity, positions, scores)
+    return final_allin_family_targets(equity, positions, scores, fallback_signal=fallback_signal)
 
 
 def cap_target_additions(
@@ -1368,12 +1550,37 @@ def cycle(state: dict, path: filesystem.Path, token: str, base: str) -> None:
             scores[ticker] = (score, volatility)
     # Cross-sectional and coarse sector-relative strength remove common proxy moves.
     scores = relative_strength(scores)
+    if scores:
+        state["last_valid_scores"] = {
+            ticker: [float(value[0]), float(value[1])] for ticker, value in scores.items()
+        }
+        state["last_valid_signal_at"] = moment
 
     stock_targets = stock_core_targets(equity, set(quotes), scores)
     if allin_active:
-        etf_targets, selected_by_family, allow_etf_buys = final_allin_family_targets(equity, positions, scores)
+        family_signals = [aggregate_signal(scores, family) for family in ETF_FAMILIES.values()]
+        fallback_info = None
+        if not any(signal is not None for signal in family_signals):
+            fallback_info = final_allin_fallback_signal(
+                quotes,
+                state.get("samples"),
+                state.get("last_valid_scores"),
+                state.get("last_valid_signal_at"),
+                moment,
+            )
+        fallback_signal = (fallback_info[1], fallback_info[2]) if fallback_info is not None else None
+        etf_targets, selected_by_family, allow_etf_buys = family_targets_for_mode(
+            True, equity, positions, scores, fallback_signal=fallback_signal
+        )
+        if fallback_info is not None:
+            note(
+                f"final_allin_fallback source={fallback_info[0]} family={fallback_info[1]} "
+                f"direction={'bull' if fallback_info[2][0] > 0 else 'bear'}"
+            )
     else:
-        etf_targets, selected_by_family, allow_etf_buys = family_targets(equity, positions, scores)
+        etf_targets, selected_by_family, allow_etf_buys = family_targets_for_mode(
+            False, equity, positions, scores
+        )
     stock_targets, etf_targets, allow_all_buys = cap_target_additions(
         equity, account.get("buying_power"), positions, stock_targets, etf_targets
     )
